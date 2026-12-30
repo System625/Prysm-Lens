@@ -7,7 +7,7 @@ PRO token: anonymous visitors get 2 minutes and a small cap on runs), so the
 encoder and the similarity search move in there and everything else (ffmpeg, SAM 3.1 and Muse Spark over HTTP,
 the voting) stays on CPU.
 
-API (what prysmblast.com/lens calls through @gradio/client): /identify(video file, url, ticket) -> JSON list of stage
+API (what prysmblast.com/lens calls through @gradio/client): /identify(video file, url, ticket, stills) -> JSON list of stage
 events, growing with each yield; the events are the ones service/app.py streams as NDJSON.
 
 The Space is public, so anyone could call /identify straight and spend the Meta API credit, skipping the website's
@@ -88,7 +88,7 @@ def neighbours(q: np.ndarray, k: int):
 if GPU:
     index.neighbours = neighbours
 
-def run(video: str | None, url: str | None, ticket: str | None = None):
+def run(video: str | None, url: str | None, ticket: str | None = None, stills: list[str] | None = None):
     if not ticket_ok(ticket):
         yield [{"stage": "error", "message": "Use Lens at https://www.prysmblast.com/lens"}]
         return
@@ -103,7 +103,8 @@ def run(video: str | None, url: str | None, ticket: str | None = None):
     try:
         src = video or svc.fetch(url.strip(), f"{work}/fetched.mp4")
         clip = svc.normalise(src, f"{work}/clip.mp4")
-        for ev in svc.identify(clip, work, embed=embed if GPU else svc.cpu_embed):
+        for ev in svc.identify(clip, work, embed=embed if GPU else svc.cpu_embed,
+                               stills=stills if video and stills else ()):
             events.append(ev)
             yield events
     except Exception as e:
@@ -122,10 +123,12 @@ with gr.Blocks(title="Prysm Lens", delete_cache=(1800, 3600)) as demo:
         video = gr.File(label="Gameplay clip", file_types=["video"], type="filepath")
         url = gr.Textbox(label="...or a link to one")
     ticket = gr.Textbox(visible=False)
+    # The clip's 16 stills, when the website made the upload small in the visitor's browser (app.use_small)
+    stills = gr.File(file_count="multiple", file_types=[".jpg"], type="filepath", visible=False)
     go = gr.Button("Identify", variant="primary")
     out = gr.JSON(label="Stages")
     # 2 vCPUs on cpu-basic: a second run at once already halves both runs' speed
-    go.click(run, [video, url, ticket], out, api_name="identify", concurrency_limit=4 if GPU else 1)
+    go.click(run, [video, url, ticket, stills], out, api_name="identify", concurrency_limit=4 if GPU else 1)
 
 if __name__ == "__main__":
     demo.queue(max_size=32).launch(max_file_size="200mb")

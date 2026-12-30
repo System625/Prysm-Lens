@@ -21,7 +21,7 @@ Env: MODEL_API_KEY (Meta Model API), LENS_DATA (folder with the index + catalog,
 LENS_INDEX (index base name, default index-q8), LENS_DAILY_CAP (identify calls per UTC day, default 400:
 each costs about $0.03 of Meta credit, so a public demo can't drain it).
 """
-import base64, io, ipaddress, json, os, re, socket, subprocess, tempfile, threading, time, unicodedata
+import base64, io, ipaddress, json, os, re, shutil, socket, subprocess, tempfile, threading, time, unicodedata
 from urllib.parse import urlparse
 import requests
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -33,9 +33,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
 
 from indexer.embed import load_model, encode
-from service.search import Index, cpus, extract_frames, keep_frames, search_rows, views
+from service.search import FRAMES, Index, cpus, extract_frames, keep_frames, search_rows, views
 from service.screen import crop_to_screen, find_screen
-from service.verify import build_request, call, prepare_clip, LABELS
+from service.verify import CLIP_HEIGHT, CLIP_MAX_BYTES, CLIP_SECONDS, LABELS, build_request, call, prepare_clip
 
 DATA = os.environ.get("LENS_DATA", "data")
 INDEX = os.environ.get("LENS_INDEX", "index-q8")
@@ -257,9 +257,35 @@ def cpu_embed(ims: list) -> np.ndarray:
     with busy:
         return encode(model, torch.stack([preprocess(v) for v in ims]))
 
-def identify(clip: str, work: str, embed=cpu_embed):
+def use_small(clip: str, stills: list[str], work: str) -> None:
+    """A browser upload made small (prysm-web components/lens/shrink.ts, from 30 Dec): the 16 stills and the <= 60 s,
+    480p copy Muse Spark watches, instead of the whole video. They go where extract_frames and prepare_clip look for
+    finished work. Whatever doesn't fit (a wrong count, not a JPEG, too big, too long) is left out and made from the
+    clip as before: the files come from a visitor's browser."""
+    if len(stills) != FRAMES:
+        return
+    try:
+        for f in stills:
+            with Image.open(f) as im:  # the size is read before any pixel is decoded
+                if im.format != "JPEG" or max(im.size) > 4000 or min(im.size) < 32:
+                    return
+                im.load()
+    except Exception:
+        return
+    os.makedirs(f"{work}/frames", exist_ok=True)
+    for i, f in enumerate(stills):
+        shutil.copy(f, f"{work}/frames/{i:02d}.jpg")
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,height",
+                            "-of", "csv=p=0", clip], capture_output=True, text=True).stdout.strip().split(",")
+    if (probe[:1] == ["h264"] and probe[1].isdigit() and int(probe[1]) <= CLIP_HEIGHT and
+            0 < duration(clip) <= CLIP_SECONDS + 1 and os.path.getsize(clip) <= CLIP_MAX_BYTES):
+        shutil.copy(clip, f"{work}/verify.mp4")
+
+def identify(clip: str, work: str, embed=cpu_embed, stills: list[str] = ()):
     """The pipeline as a generator of stage events. `embed` turns PIL images into normalised query vectors;
-    the GPU Space passes one that runs the encoder (and the index search) on a ZeroGPU slot."""
+    the GPU Space passes one that runs the encoder (and the index search) on a ZeroGPU slot. `stills`: use_small."""
+    if stills:
+        use_small(clip, list(stills), work)
     index, _, games = load()
     pool = ThreadPoolExecutor(4)
     # Muse Spark's copy of the clip (<= 60 s, 480p) encodes in the background while the search runs.
