@@ -7,6 +7,17 @@ from PIL import Image, ImageOps
 
 FRAMES = 16
 
+def cpus() -> int:
+    """CPUs this container may use. os.cpu_count() reports the host's cores, and torch starting that many threads
+    on a 2-vCPU allowance made the encoder ~4x slower than 2 threads on a laptop (1 Nov)."""
+    try:
+        q, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if q != "max":
+            return max(1, round(int(q) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return os.cpu_count() or 1
+
 def extract_frames(clip: str, folder: str, n: int = FRAMES) -> list[str]:
     """n frames spread evenly over the clip, skipping the first and last 5% (intros, end cards)."""
     have = sorted(glob.glob(f"{folder}/*.jpg"))
@@ -19,7 +30,9 @@ def extract_frames(clip: str, folder: str, n: int = FRAMES) -> list[str]:
         t = dur * (0.05 + 0.9 * i / max(n - 1, 1))
         subprocess.run(["ffmpeg", "-v", "error", "-threads", "1", "-ss", f"{t:.2f}", "-i", clip, "-frames:v", "1",
                         "-vf", "scale=-2:720", "-q:v", "3", f"{folder}/{i:02d}.jpg", "-y"], check=False)
-    with ThreadPoolExecutor(4) as ex:  # 16 seeks one after another took 12-20 s on a 2-vCPU host
+    # 16 seeks one after another took 12-20 s on a 2-vCPU host. With the cores for it, all 16 at once take half as long
+    # as 4 at a time and write the same bytes (30 Dec, 4 clips).
+    with ThreadPoolExecutor(n if cpus() >= 8 else 4) as ex:
         list(ex.map(grab, range(n)))
     return sorted(glob.glob(f"{folder}/*.jpg"))
 

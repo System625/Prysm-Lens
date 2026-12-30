@@ -24,7 +24,7 @@ each costs about $0.03 of Meta credit, so a public demo can't drain it).
 import base64, io, ipaddress, json, os, re, socket, subprocess, tempfile, threading, time, unicodedata
 from urllib.parse import urlparse
 import requests
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import numpy as np, torch
 from fastapi import FastAPI, File, Form, UploadFile
@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
 
 from indexer.embed import load_model, encode
-from service.search import Index, extract_frames, keep_frames, search_rows, views
+from service.search import Index, cpus, extract_frames, keep_frames, search_rows, views
 from service.screen import crop_to_screen, find_screen
 from service.verify import build_request, call, prepare_clip, LABELS
 
@@ -47,18 +47,7 @@ SHOT_URL = "https://images.igdb.com/igdb/image/upload/{size}/{id}.jpg"
 # "Tomboy: Sex in the Forest" and its screenshots on the page (3 Nov), so search results leave them out.
 ADULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adult-ids.json")
 
-def cpu_quota() -> int:
-    """CPUs this container may use. os.cpu_count() reports the host's cores, and torch starting that many threads
-    on a 2-vCPU allowance made the encoder ~4x slower than 2 threads on a laptop (1 Nov)."""
-    try:
-        q, period = open("/sys/fs/cgroup/cpu.max").read().split()
-        if q != "max":
-            return max(1, round(int(q) / int(period)))
-    except (OSError, ValueError):
-        pass
-    return os.cpu_count() or 1
-
-THREADS = int(os.environ.get("LENS_THREADS", cpu_quota()))
+THREADS = int(os.environ.get("LENS_THREADS", cpus()))
 torch.set_num_threads(THREADS)
 
 app = FastAPI(title="Prysm Lens")
@@ -272,7 +261,7 @@ def identify(clip: str, work: str, embed=cpu_embed):
     """The pipeline as a generator of stage events. `embed` turns PIL images into normalised query vectors;
     the GPU Space passes one that runs the encoder (and the index search) on a ZeroGPU slot."""
     index, _, games = load()
-    pool = ThreadPoolExecutor(2)
+    pool = ThreadPoolExecutor(4)
     # Muse Spark's copy of the clip (<= 60 s, 480p) encodes in the background while the search runs.
     small = pool.submit(prepare_clip, clip, f"{work}/verify.mp4")
     ms, t = {}, time.time()
@@ -288,44 +277,61 @@ def identify(clip: str, work: str, embed=cpu_embed):
     sam = pool.submit(find_screen, every, f"{work}/sam.json", keep)
     per_frame = [views(Image.open(f)) for f in frames]
     full = search_rows(embed([v for vs in per_frame for v in vs]), [len(vs) for vs in per_frame])
+
+    def candidates(query: np.ndarray) -> list[dict]:
+        ranked = [(g, s) for g, s in index.rank(query, top=40) if g not in state["adult"]][:10]
+        items = []
+        for g, score in ranked:
+            meta = games.get(g, {})
+            items.append({"id": g, "title": meta.get("title", str(g)), "year": (meta.get("release_date") or "")[:4] or None,
+                          "score": round(score, 3), "editions": [m for m in index.members(g) if m != g][:5],
+                          "shots": [SHOT_URL.format(size="t_screenshot_med", id=s) for s in index.evidence(query, g)]})
+        return items
+
+    def ask(items: list[dict], crops: list) -> dict:
+        with ThreadPoolExecutor(16) as fetchers:
+            cands = [{"title": c["title"], "year": c["year"],
+                      "shots": inline([u.replace("t_screenshot_med", "t_logo_med") for u in c["shots"]], fetchers)}
+                     for c in items]
+        # A filmed screen: Muse Spark also gets SAM's crops, or it judges a room with a small monitor in it.
+        screen = [thumb(c, 480) for c in crops]
+        # 2 tries of <= 100 s: the web route that streams this to the browser is cut off at 300 s, and a run cut off
+        # mid-call left the page sitting on step 4 with no answer and no error (3 Nov).
+        return call(build_request(small.result(), cands, "first", screen=screen), os.environ["MODEL_API_KEY"],
+                    tries=2, read_timeout=100)
+
+    # Most clips film no screen (97 of the 104 benchmark clips), so Muse Spark starts now, on the plain frames, and the
+    # answer doesn't wait for SAM. When SAM does find a screen, that call is dropped (~$0.015 lost) and made again with
+    # the crops. Without a screen the request is the same as before (30 Dec).
+    query, items = full, candidates(full)
+    spark = pool.submit(ask, items, [])
+    ms["embed"] = int((time.time() - t) * 1000)
     sam_error = None
     try:
-        boxes = sam.result(timeout=90)
+        # SAM usually takes 2-3 s but took 45 s on 2 Dec: once Muse Spark has answered, SAM gets 5 more seconds.
+        wait({sam, spark}, timeout=90, return_when=FIRST_COMPLETED)
+        boxes = sam.result(timeout=5)
     except Exception as e:  # SAM down or slow: search the plain frames rather than fail the request
-        boxes, sam_error = {}, str(e)[:200]
+        boxes, sam_error = {}, str(e)[:200] or type(e).__name__
     crops = crop_to_screen(frames, boxes) if boxes else []
     yield {"stage": "screen", "found": bool(boxes), "boxes": {str(k): v for k, v in boxes.items()},
            "crops": [thumb(c) for c in crops], "error": sam_error}
     ms["sam"] = int((time.time() - t) * 1000); t = time.time()
 
-    query = embed(crops) if crops else full
-    ranked = [(g, s) for g, s in index.rank(query, top=40) if g not in state["adult"]][:10]
-    evidence = {g: index.evidence(query, g) for g, _ in ranked}
-    items = []
-    for g, score in ranked:
-        meta = games.get(g, {})
-        items.append({"id": g, "title": meta.get("title", str(g)), "year": (meta.get("release_date") or "")[:4] or None,
-                      "score": round(score, 3), "editions": [m for m in index.members(g) if m != g][:5],
-                      "shots": [SHOT_URL.format(size="t_screenshot_med", id=s) for s in evidence[g]]})
+    if crops:
+        query = embed(crops)
+        items = candidates(query)
+        spark = pool.submit(ask, items, crops)
     yield {"stage": "candidates", "items": items}
     ms["search"] = int((time.time() - t) * 1000); t = time.time()
 
-    with ThreadPoolExecutor(16) as fetchers:
-        cands = [{"title": c["title"], "year": c["year"],
-                  "shots": inline([SHOT_URL.format(size="t_logo_med", id=s) for s in evidence[c["id"]]], fetchers)}
-                 for c in items]
-    # A filmed screen: Muse Spark also gets SAM's crops, or it judges a room with a small monitor in it.
-    screen = [thumb(c, 480) for c in crops]
-    # 2 tries of <= 100 s: the web route that streams this to the browser is cut off at 300 s, and a run cut off
-    # mid-call left the page sitting on step 4 with no answer and no error (3 Nov).
     try:
-        res = call(build_request(small.result(), cands, "first", screen=screen), os.environ["MODEL_API_KEY"],
-                   tries=2, read_timeout=100)
+        res = spark.result()
     except Exception as e:  # the visitor gets plain words; the Space log keeps the API's own
         print(f"spark failed: {str(e)[:300]}", flush=True)
         raise RuntimeError("Muse Spark didn't answer this time. Try again in a minute.") from e
     pool.shutdown(wait=False)
-    usd = 0.01 + res["usd"]  # one SAM video call (50-frame minimum) + Muse Spark
+    usd = 0.01 + res["usd"] * (2 if crops else 1)  # one SAM video call (50-frame minimum) + Muse Spark (+ the dropped call)
     if res.get("error"):
         print(f"spark gave no answer: {res['error']}", flush=True)
     a = tidy(res["answer"] or {})
